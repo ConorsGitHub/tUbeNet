@@ -6,7 +6,7 @@ Created on Wed Sep  3 16:04:47 2025
 @author: natalie
 """
 
- # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """tUbeNet 3D 
 Data Preprocessing script: load image data (and optional labels) and convert into zarr format with data header
 
@@ -59,7 +59,7 @@ def main(args):
     else:
         label_filenames = [None]*len(image_filenames)
     
-       
+    
     # Process and save each dataset in directory
     for image_filename, label_filename in zip(image_filenames, label_filenames):
         # Set names and paths
@@ -108,23 +108,23 @@ def main(args):
             train_name = str(output_name)+"_train"
             
             train_path, train_header = tube.save_as_dask_array(train_data, labels=train_labels, 
-                                                               output_path=train_folder, 
-                                                               output_name=train_name, 
-                                                               chunks=chunks)
+                                                            output_path=train_folder, 
+                                                            output_name=train_name, 
+                                                            chunks=chunks)
             print("Processed training data and header files saved to "+str(train_path))
             
             # Save test data
             test_path, test_header = tube.save_as_dask_array(test_data, labels=test_labels, 
-                                                               output_path=test_folder, 
-                                                               output_name=test_name, 
-                                                               chunks=chunks)
+                                                            output_path=test_folder, 
+                                                            output_name=test_name, 
+                                                            chunks=chunks)
             print("Processed test data and header files saved to "+str(test_path))
             
         else:
             save_path, save_header = tube.save_as_dask_array(data, labels=labels, 
-                                                               output_path=output_path, 
-                                                               output_name=output_name, 
-                                                               chunks=chunks)
+                                                            output_path=output_path, 
+                                                            output_name=output_name, 
+                                                            chunks=chunks)
             print("Processed data and header files saved to "+str(save_path))
 
 def parse_chunks(values):
@@ -147,13 +147,13 @@ if __name__ == "__main__":
                         help="Directory where processed data will be saved")
     parser.add_argument("--chunks", type=int, nargs="+", default=[64, 64, 64],
                         help="Chunk size for saving zarr files. "
-                             "Provide 1 value (isotropic) or 3 values (anisotropic). "
-                             "E.g. --chunks 64 OR --chunks 64 64 32")
+                            "Provide 1 value (isotropic) or 3 values (anisotropic). "
+                            "E.g. --chunks 64 OR --chunks 64 64 32")
     parser.add_argument("--val_fraction", type=float, default=0.0,
                         help="Fraction of data to use for validation (0-1)")
     parser.add_argument("--crop", action='store_true',
                         help="Enable cropping if there are large background sections with no vessels")
-                               
+                            
 
     args = parser.parse_args() 
     args.chunks = parse_chunks(args.chunks) #create tuple of values for chunk dimensions

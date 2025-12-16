@@ -46,9 +46,9 @@ def main(args):
     
     # Create empty data directory    
     data_dir = DataDir([], image_dims=[], 
-                       image_filenames=[], 
-                       label_filenames=[], 
-                       data_type=[], exclude_region=[])
+                    image_filenames=[], 
+                    label_filenames=[], 
+                    data_type=[], exclude_region=[])
     
     # Fill directory from headers
     for header in headers:
@@ -118,11 +118,11 @@ if __name__ == "__main__":
 
     parser.add_argument("--volume_dims", type=int, nargs="+", default=[64, 64, 64],
                         help="Volume dimensions passed to CNN. Provide 1 value (isotropic) "
-                             "or 3 values (anisotropic). E.g. --volume_dims 64 OR --volume_dims 32 64 64")
+                            "or 3 values (anisotropic). E.g. --volume_dims 64 OR --volume_dims 32 64 64")
     parser.add_argument("--overlap", type=int, nargs="+", default=None,
                         help="Overlap between patches during inference. Provide 1 value (isotropic) "
-                             "or 3 values (anisotropic). E.g. --overlap 32 OR --volume_dims 16 32 32. "
-                             "Defaults to half of volume_dims.")
+                            "or 3 values (anisotropic). E.g. --overlap 32 OR --volume_dims 16 32 32. "
+                            "Defaults to half of volume_dims.")
     parser.add_argument("--binary_output", action="store_true",
                         help="Save predictions as binary image. Otherwise, the softmax output will be saved.")
     parser.add_argument("--preview", action="store_true",

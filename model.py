@@ -4,19 +4,30 @@ Created on Wed Jun  8 13:21:04 2022
 
 @author: Natal
 """
+
+"""To do:
+Reduce layers to 4 to imrpove skeletal integrity, done
+deep supervision
+dice loss not entirely sufficient
+Choose better loss for thin structures
+
+longer range context
+no attention to emphasize small structures (skeletons)
+"""
 #Import libraries
 import os
 from functools import partial
 import tUbeNet_functions as tube
 
 # import required objects and fuctions from keras
-from tensorflow.keras.models import Model
+from tensorflow.python.keras.models import Model
 # CNN layers
-from tensorflow.keras.layers import (
+from tensorflow.python.keras.layers import (
     Input, concatenate, Conv3D, MaxPooling3D, 
-    Conv3DTranspose, LeakyReLU, Dropout, Dense, Flatten, GroupNormalization)
+    Conv3DTranspose, LeakyReLU, Dropout, Dense, Flatten, GroupNormalization, 
+    UpSampling3D, Add, Multiply, Activation)
 # opimiser
-from tensorflow.keras.optimizers import Adam
+from tensorflow.python.keras.optimizers import Adam
 
 # import tensor flow
 import tensorflow as tf
@@ -28,10 +39,10 @@ K.set_image_data_format('channels_last')
 # set memory limit on gpu
 physical_devices = tf.config.list_physical_devices('GPU')
 try:
-  for gpu in physical_devices:
-      tf.config.set_memory_growth(gpu, True)
+    for gpu in physical_devices:
+        tf.config.set_memory_growth(gpu, True)
 except:
-  pass
+    pass
 
 
 """Model blocks"""
@@ -48,6 +59,37 @@ class AttnBlock(tf.keras.layers.Layer):
 		attn_map=self.map(dot_prod)
 		return attn_map*query
     
+def AttentionGate_3D(x, g, inter_channels):
+    """
+    x : skip connection from encoder
+    g : gating signal from decoder
+    inter_channels : usually x_channels // 2
+
+    Returns: x * attention_coefficients
+    """
+
+    # 1×1×1 conv to reduce channels
+    theta_x = Conv3D(inter_channels, kernel_size=1, strides=1, padding='same')(x)
+    phi_g   = Conv3D(inter_channels, kernel_size=1, strides=1, padding='same')(g)
+
+    # Make g and x spatially compatible
+    upsample_g = UpSampling3D(size=(theta_x.shape[1] // phi_g.shape[1],
+                                    theta_x.shape[2] // phi_g.shape[2],
+                                    theta_x.shape[3] // phi_g.shape[3]))(phi_g)
+
+    # Combine them
+    add_xg = Add()([theta_x, upsample_g])
+    act_xg = Activation('relu')(add_xg)
+
+    # Produce attention coefficients (0–1 mask)
+    psi = Conv3D(1, kernel_size=1, strides=1, padding='same')(act_xg)
+    psi = Activation('sigmoid')(psi)
+
+    # Attention mask * skip connection
+    out = Multiply()([x, psi])
+
+    return out
+
 class EncodeBlock(tf.keras.layers.Layer):
 	def __init__(self, channels=32, alpha=0.2, dropout=0.3):
 		super(EncodeBlock,self).__init__()
@@ -69,25 +111,30 @@ class EncodeBlock(tf.keras.layers.Layer):
 		return drop
 
 class DecodeBlock(tf.keras.layers.Layer):
-	def __init__(self, channels=32, alpha=0.2):
-		super(DecodeBlock,self).__init__()
-		self.transpose = Conv3DTranspose(channels, (2, 2, 2), strides=(2, 2, 2), padding='same', kernel_initializer='he_uniform')
-		self.conv = Conv3D(channels, (3, 3, 3), activation= 'linear', padding='same', kernel_initializer='he_uniform')
-		self.norm = GroupNormalization(groups=int(channels/4), axis=4)
-		self.lrelu = LeakyReLU(negative_slope=alpha)
-		self.channels = channels
-	def call (self, skip, x, attention=False):
-		if attention:
-			attn = AttnBlock(channels=self.channels)(skip, x)
-		else:
-			attn = concatenate([skip, x], axis=4)
-		transpose = self.transpose(attn)
-		activ1 = self.lrelu(transpose)
-		norm1 = self.norm(activ1)
-		conv = self.conv(norm1)
-		activ2 = self.lrelu(conv)
-		norm2 = self.norm(activ2)
-		return norm2
+    def __init__(self, channels, alpha=1.0, attention=False):
+        super().__init__()
+        self.channels = channels
+        self.alpha = alpha
+        self.attention = attention
+
+    def call(self, skip, x, attention=False):
+        # upsample decoder feature map
+        x = UpSampling3D(size=(2,2,2))(x)
+        x = Conv3D(self.channels, 3, padding='same', activation='relu')(x)
+
+        # apply attention gate
+        if self.attention:
+            inter_channels = skip.shape[-1] // 2 
+            skip = AttentionGate_3D(skip, x, inter_channels)
+
+        # concatenate skip + decoder features
+        x = concatenate()([skip, x])
+
+        # final convolution refining
+        x = Conv3D(self.channels, 3, padding='same', activation='relu')(x)
+        x = Conv3D(self.channels, 3, padding='same', activation='relu')(x)
+
+        return x
     
 class UBlock(tf.keras.layers.Layer):
 	def __init__(self, channels=32, alpha=0.2):
@@ -130,29 +177,32 @@ class tUbeNet(tf.keras.Model):
         
     def build_model(self, encoder_only=False):        
         inputs = Input((*self.input_dims, 1))
-             
-        block1 = EncodeBlock(channels=32, alpha=self.alpha, dropout=self.dropout)(inputs)
-        block2 = EncodeBlock(channels=64, alpha=self.alpha, dropout=self.dropout)(block1)
+        
+        # Encoder
+        block1 = EncodeBlock(channels=32,  alpha=self.alpha, dropout=self.dropout)(inputs)
+        block2 = EncodeBlock(channels=64,  alpha=self.alpha, dropout=self.dropout)(block1)
         block3 = EncodeBlock(channels=128, alpha=self.alpha, dropout=self.dropout)(block2)
         block4 = EncodeBlock(channels=256, alpha=self.alpha, dropout=self.dropout)(block3)
-        block5 = EncodeBlock(channels=512, alpha=self.alpha, dropout=self.dropout)(block4)
-        
-        block6 = UBlock(channels=1024, alpha=self.alpha)(block5)
-        
+
+        # Bottleneck
+        bottleneck = UBlock(channels=512, alpha=self.alpha)(block4)
+
         if encoder_only:
-            output = EncoderOnlyOutput(channels=64, alpha=self.alpha)(block6)
-            
+            output = EncoderOnlyOutput(channels=64, alpha=self.alpha)(bottleneck)
+
         else:
-            upblock1 = DecodeBlock(channels=512, alpha=self.alpha)(block5, block6, attention=self.attention)
-            upblock2 = DecodeBlock(channels=256, alpha=self.alpha)(block4, upblock1, attention=self.attention)
-            upblock3 = DecodeBlock(channels=128, alpha=self.alpha)(block3, upblock2, attention=self.attention)
-            upblock4 = DecodeBlock(channels=64, alpha=self.alpha)(block2, upblock3, attention=self.attention)
-            upblock5 = DecodeBlock(channels=32, alpha=self.alpha)(block1, upblock4, attention=self.attention)
-    
-            output = Conv3D(self.n_classes, (1, 1, 1), activation='softmax')(upblock5)
-            
-        model = Model(inputs=inputs, outputs=output) 
+            # Decoder with attention
+            upblock1 = DecodeBlock(channels=256, alpha=self.alpha, attention=self.attention)(block4, bottleneck)
+            upblock2 = DecodeBlock(channels=128, alpha=self.alpha, attention=self.attention)(block3, upblock1)
+            upblock3 = DecodeBlock(channels=64,  alpha=self.alpha, attention=self.attention)(block2, upblock2)
+            upblock4 = DecodeBlock(channels=32,  alpha=self.alpha, attention=self.attention)(block1, upblock3)
+
+            # Final output
+            output = Conv3D(self.n_classes, (1, 1, 1), activation='softmax')(upblock4)
+
+        model = Model(inputs=inputs, outputs=output)
         return model
+
     
     def selectLoss(self, loss_name, class_weights=None):
         """select loss from custom losses"""
@@ -170,7 +220,7 @@ class tUbeNet(tf.keras.Model):
             print('Loss not recognised, using categorical crossentropy')
             custom_loss='categorical_crossentropy'   
         return custom_loss
-  
+
     def create(self, loss=None, class_weights=(1,1), learning_rate=1e-3, metrics=['accuracy'], encoder_only=False):
         custom_loss = self.selectLoss(loss,class_weights)
         
@@ -181,8 +231,8 @@ class tUbeNet(tf.keras.Model):
             strategy = tf.distribute.MirroredStrategy()
             print("Creating model on {} GPUs".format(n_gpus))
             with strategy.scope():	
-    	           model = self.build_model(encoder_only=encoder_only)
-    	           model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
+                model = self.build_model(encoder_only=encoder_only)
+                model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
         else:
             model = self.build_model(encoder_only=encoder_only)
             model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
@@ -192,7 +242,7 @@ class tUbeNet(tf.keras.Model):
         return model
     
     def load_weights(self, filename=None, loss=None, class_weights=(1,1), 
-             learning_rate=1e-5, metrics=['accuracy'], freeze_layers=0, fine_tune=False):
+            learning_rate=1e-5, metrics=['accuracy'], freeze_layers=0, fine_tune=False):
         """ Fine Tuning
         Replaces classifer layer and freezes shallow layers for fine tuning
         Inputs:
@@ -221,56 +271,56 @@ class tUbeNet(tf.keras.Model):
         
         if fine_tune:
             if n_gpus>1:
-    	           strategy = tf.distribute.MirroredStrategy()
-    	           print("Creating model on {} GPUs".format(n_gpus))
-    	           with strategy.scope():
-    	                  model = self.build_model()
-    	                  # load weights into new model
-    	                  model.load_weights(mfile)
-                          
-    	                  # recover the output from the last layer in the model and use as input to new Classifer
-    	                  last = model.layers[-2].output
-    	                  classifier = Conv3D(self.n_classes, (1, 1, 1), activation='softmax', name='newClassifier')(last)
-    	                  model = Model(inputs=[model.input], outputs=[classifier])
-                          # freeze weights for selected layers
-    	                  for layer in model.layers[:freeze_layers]: layer.trainable = False
-                          
-    	                  model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
+                strategy = tf.distribute.MirroredStrategy()
+                print("Creating model on {} GPUs".format(n_gpus))
+                with strategy.scope():
+                    model = self.build_model()
+                    # load weights into new model
+                    model.load_weights(mfile)
+                    
+                    # recover the output from the last layer in the model and use as input to new Classifer
+                    last = model.layers[-2].output
+                    classifier = Conv3D(self.n_classes, (1, 1, 1), activation='softmax', name='newClassifier')(last)
+                    model = Model(inputs=[model.input], outputs=[classifier])
+                    # freeze weights for selected layers
+                    for layer in model.layers[:freeze_layers]: layer.trainable = False
+                    
+                    model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
             else:
-    	           model = self.build_model()
-    	           # load weights into new model
-    	           model.load_weights(mfile)
-                          
-    	           # recover the output from the last layer in the model and use as input to new Classifer
-    	           last = model.layers[-2].output
-    	           classifier = Conv3D(self.n_classes, (1, 1, 1), activation='softmax', name='newClassifier')(last)
-    	           model = Model(inputs=[model.input], outputs=[classifier])
-    	           # freeze weights for selected layers
-    	           for layer in model.layers[:freeze_layers]: layer.trainable = False
-                          
-    	           model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
+                model = self.build_model()
+                # load weights into new model
+                model.load_weights(mfile)
+                        
+                # recover the output from the last layer in the model and use as input to new Classifer
+                last = model.layers[-2].output
+                classifier = Conv3D(self.n_classes, (1, 1, 1), activation='softmax', name='newClassifier')(last)
+                model = Model(inputs=[model.input], outputs=[classifier])
+                # freeze weights for selected layers
+                for layer in model.layers[:freeze_layers]: layer.trainable = False
+                        
+                model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
 
         else:
             if n_gpus>1:
-    	           strategy = tf.distribute.MirroredStrategy()
-    	           print("Creating model on {} GPUs".format(n_gpus))
-    	           with strategy.scope():
-    	                  model = self.build_model()
-    	                  # load weights into new model
-    	                  model.load_weights(mfile)
-    	                  model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
+                strategy = tf.distribute.MirroredStrategy()
+                print("Creating model on {} GPUs".format(n_gpus))
+                with strategy.scope():
+                        model = self.build_model()
+                        # load weights into new model
+                        model.load_weights(mfile)
+                        model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
             else:
-    	           model = self.build_model()
-    	           # load weights into new model
-    	           model.load_weights(mfile)
-    	           model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
+                model = self.build_model()
+                # load weights into new model
+                model.load_weights(mfile)
+                model.compile(optimizer=Adam(learning_rate=learning_rate), loss=custom_loss, metrics=metrics)
 
         print('Model Summary')
         model.summary()
         return model
         
     def load_encoder(self, filename=None, loss=None, class_weights=(1,1), 
-             learning_rate=1e-5, metrics=['accuracy']):
+            learning_rate=1e-5, metrics=['accuracy']):
         """ Fine Tuning
         Replaces classifer layer and freezes shallow layers for fine tuning
         Inputs:
